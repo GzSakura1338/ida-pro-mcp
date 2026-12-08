@@ -250,7 +250,7 @@ def test_failed_gui_fallback_cleans_new_parts_after_worker_failure(tmp_path):
     )
     sup = _FailingSupervisor()
     with pytest.raises(ConnectionResetError):
-        sup._reopen_gui_session_headless(gui_session)
+        sup._reopen_headless(gui_session)
 
     assert existing.read_bytes() == b"existing database state"
     assert not Path(str(sample) + ".id1").exists()
@@ -682,7 +682,7 @@ def test_open_session_uses_matching_gui_instance(tmp_path):
         restore()
 
 
-def test_open_session_removes_stale_existing_mapping(tmp_path):
+def test_open_session_reopens_hibernated_session_for_the_same_path(tmp_path):
     sample = tmp_path / "sample.bin"
     sample.write_bytes(b"x")
     restore = _patch_discovery(instances=[], probe=False)
@@ -697,8 +697,10 @@ def test_open_session_removes_stale_existing_mapping(tmp_path):
         with sup._lock:
             sup._register_session_locked(stale, str(sample.resolve()))
         session = sup.open_session(str(sample), session_id="new")
-        assert session.session_id == "new"
-        assert "stale" not in sup.sessions
+        assert session.session_id == "stale"
+        assert session.is_alive()
+        assert sup.opened[-1][1]["run_auto_analysis"] is False
+        assert "new" not in sup.sessions
     finally:
         restore()
 
@@ -724,7 +726,8 @@ def test_open_session_ignores_dead_workers_for_max_worker_limit(tmp_path):
         session = sup.open_session(str(new_path), session_id="new")
 
         assert session.session_id == "new"
-        assert "stale" not in sup.sessions
+        # Hibernated: kept for reopening, but it does not hold the only slot.
+        assert "stale" in sup.sessions
     finally:
         restore()
 
@@ -1506,3 +1509,134 @@ def test_open_session_still_raises_when_no_concurrent_winner(tmp_path):
     sup = _FailingOpen()
     with pytest.raises(RuntimeError, match="Failed to open database"):
         sup.open_session(str(binary.resolve()))
+
+
+@pytest.fixture
+def _no_lean_env(monkeypatch):
+    for name in ("IDA_MCP_LEAN", "IDA_MCP_IDLE_TTL", "IDA_MCP_SCHEMA_TTL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_open_session_defaults_to_lazy_warmup(tmp_path, _no_lean_env):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    sup = _FakeSupervisor()
+    session = sup.open_session(str(sample), session_id="sample")
+    args = sup.opened[0][1]
+    assert args["build_caches"] is False
+    assert args["init_hexrays"] is False
+    assert session.open_options == {
+        "run_auto_analysis": True,
+        "build_caches": False,
+        "init_hexrays": False,
+        "idle_ttl_sec": 600,
+    }
+
+
+def test_hibernated_worker_is_reopened_with_its_open_options(tmp_path, _no_lean_env):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    (tmp_path / "sample.bin.i64").write_bytes(b"saved on exit")
+    restore = _patch_discovery(instances=[], probe=False)
+    try:
+        sup = _FakeSupervisor()
+        first = sup.open_session(
+            str(sample), session_id="s", build_caches=True, init_hexrays=False, idle_ttl_sec=900
+        )
+        first.process.returncode = 0  # saved and exited on its idle TTL
+
+        entry = sup.list_sessions()[0]
+        assert entry["is_active"] is False
+        assert entry["hibernated"] is True
+
+        reopened = sup.resolve_session("s")
+        assert reopened is not first
+        assert reopened.session_id == "s"
+        assert reopened.is_alive()
+        assert reopened.metadata.get("reopened") is True
+        args = sup.opened[-1][1]
+        assert args["run_auto_analysis"] is False
+        assert args["preferred_session_id"] == "s"
+        assert (args["build_caches"], args["init_hexrays"], args["idle_ttl_sec"]) == (True, False, 900)
+        assert sup.resolve_session("s") is reopened
+        assert "hibernated" not in sup.list_sessions()[0]
+    finally:
+        restore()
+
+
+def test_hibernated_worker_reopens_the_saved_database_when_the_binary_is_gone(tmp_path):
+    sample = tmp_path / "sample.bin"
+    idb = tmp_path / "sample.bin.i64"
+    sample.write_bytes(b"x")
+    idb.write_bytes(b"idb")
+    sup = _FakeSupervisor()
+    first = sup.open_session(str(sample), session_id="s")
+    first.process.returncode = 0
+    sample.unlink()
+
+    reopened = sup.resolve_session("s")
+
+    assert reopened.session_id == "s"
+    assert sup.opened[-1][1]["input_path"] == str(idb.resolve())
+
+
+def test_reopen_without_a_saved_database_analyses_as_the_first_open_did(tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    sup = _FakeSupervisor()
+    first = sup.open_session(str(sample), session_id="s", run_auto_analysis=True)
+    first.process.returncode = 1
+
+    sup.resolve_session("s")
+
+    assert sup.opened[-1][1]["run_auto_analysis"] is True
+
+
+def test_a_stale_reference_gets_the_replacement_instead_of_a_second_reopen(tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    sup = _FakeSupervisor()
+    first = sup.open_session(str(sample), session_id="s")
+    first.process.returncode = 0
+
+    replacement = sup._reopen_headless(first)
+    again = sup._reopen_headless(first)
+
+    assert again is replacement
+    assert len(sup.opened) == 2
+
+
+def test_live_but_unreachable_worker_is_not_reopened(tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    sup = _FakeSupervisor()
+    session = sup.open_session(str(sample), session_id="s")
+    sup._session_is_reachable = lambda candidate: False
+
+    with pytest.raises(RuntimeError, match="not reachable"):
+        sup.resolve_session("s")
+    assert len(sup.opened) == 1
+    assert session.process.returncode == 0
+
+
+def test_spawned_worker_starts_with_the_short_schema_ttl(monkeypatch):
+    captured: dict = {}
+
+    class _Popen:
+        pid = 4242
+        returncode = None
+
+        def __init__(self, cmd, **_kwargs):
+            captured["cmd"] = cmd
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(supmod.subprocess, "Popen", _Popen)
+    monkeypatch.setattr(supmod.IdalibSupervisor, "_wait_worker_ready", lambda *_a, **_k: None)
+    monkeypatch.setenv("IDA_MCP_SCHEMA_TTL", "45")
+
+    supmod.IdalibSupervisor(supmod.McpServer("test"))._spawn_worker()
+
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--idle-ttl") + 1] == "45.0"

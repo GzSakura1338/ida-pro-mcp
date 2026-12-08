@@ -23,8 +23,10 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from typing import Annotated, Any, TypedDict
+
+from ida_pro_mcp import lean
 
 
 logger = logging.getLogger(__name__)
@@ -152,6 +154,7 @@ class IdalibSessionListInfo(IdalibSessionInfo, total=False):
     adopted: bool
     pid: int | None
     worker_pid: int | None
+    hibernated: bool
 
 
 class IdalibOpenResult(TypedDict, total=False):
@@ -196,6 +199,7 @@ class WorkerSession:
     pid: int | None = None
     last_warmup: dict[str, Any] | None = None
     unresponsive_since: float | None = None
+    open_options: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> IdalibSessionInfo:
         return {
@@ -245,6 +249,7 @@ class IdalibSupervisor:
         self._tools_cache: dict[tuple[str, ...], list[dict]] = {}
         self._resources_cache: dict[str, list[dict]] = {}
         self._lock = RLock()
+        self._reopen_locks: dict[str, Lock] = {}
 
     # ------------------------------------------------------------------
     # Worker process lifecycle
@@ -265,6 +270,10 @@ class IdalibSupervisor:
             "127.0.0.1",
             "--port",
             str(port),
+            # Until idb_open sets the session TTL: a worker spawned only to list
+            # the tool schema must not sit on an idalib runtime for long.
+            "--idle-ttl",
+            str(lean.schema_worker_ttl_sec()),
             *self.worker_args,
         ]
         logger.info("Spawning idalib worker on 127.0.0.1:%d", port)
@@ -406,23 +415,13 @@ class IdalibSupervisor:
         self._schema_worker = None
         return None
 
-    def _prune_dead_worker_sessions_locked(self) -> None:
-        stale_session_ids = [
-            session.session_id
-            for session in self.sessions.values()
-            if session.backend == "worker" and session.owned and self._process_exited(session)
-        ]
-        for session_id in stale_session_ids:
-            stale = self._unregister_session_locked(session_id)
-            if stale is not None:
-                self._terminate_worker(stale)
-
     def _allocate_worker_locked(self) -> WorkerSession:
         worker = self._take_schema_worker_for_session()
         if worker is not None:
             return worker
 
-        self._prune_dead_worker_sessions_locked()
+        # Sessions whose worker exited stay registered (hibernated, reopened on
+        # the next call) but do not hold a slot.
         owned_workers = sum(
             1
             for session in self.sessions.values()
@@ -821,16 +820,31 @@ class IdalibSupervisor:
         *,
         mode: str = "prefer_headless",
         run_auto_analysis: bool = True,
-        build_caches: bool = True,
-        init_hexrays: bool = True,
-        idle_ttl_sec: int = 7200,
+        build_caches: bool | None = None,
+        init_hexrays: bool | None = None,
+        idle_ttl_sec: int | None = None,
         session_id: str | None = None,
     ) -> WorkerSession:
         if mode not in IDB_OPEN_MODES:
             raise ValueError(
                 f"Unknown mode: {mode!r}. Expected one of: {sorted(IDB_OPEN_MODES)}."
             )
+        if build_caches is None:
+            build_caches = lean.warmup_default()
+        if init_hexrays is None:
+            init_hexrays = lean.warmup_default()
+        if idle_ttl_sec is None:
+            idle_ttl_sec = lean.idle_ttl_sec()
         resolved = self._normalize_input_path(input_path)
+        with self._lock:
+            existing = self.path_to_session.get(self._path_key(resolved))
+            hibernated = self.sessions.get(existing) if existing is not None else None
+        headless = mode in ("prefer_headless", "force_headless")
+        if headless and hibernated is not None and self._worker_exited(hibernated):
+            try:
+                return self.resolve_session(hibernated.session_id)
+            except Exception:
+                logger.info("Reopening hibernated session %s failed; opening afresh", hibernated.session_id)
         with self._lock:
             existing = self.path_to_session.get(self._path_key(resolved))
             if existing is not None:
@@ -932,6 +946,12 @@ class IdalibSupervisor:
             owned=True,
             pid=worker.process.pid if worker.process is not None else None,
             last_warmup=opened.get("warmup") if isinstance(opened, dict) else None,
+            open_options={
+                "run_auto_analysis": run_auto_analysis,
+                "build_caches": build_caches,
+                "init_hexrays": init_hexrays,
+                "idle_ttl_sec": idle_ttl_sec,
+            },
         )
         with self._lock:
             existing = self.path_to_session.get(self._path_key(resolved))
@@ -964,11 +984,13 @@ class IdalibSupervisor:
             raise session_collision_error
         return existing_session
 
-    def _resolve_gui_fallback_path(self, session: WorkerSession) -> str:
+    def _reopen_path(self, session: WorkerSession) -> str:
         candidates = [session.input_path]
         requested_path = session.metadata.get("requested_path")
         if isinstance(requested_path, str) and requested_path and requested_path not in candidates:
             candidates.append(requested_path)
+        if not session.input_path.lower().endswith((".i64", ".idb")):
+            candidates += [session.input_path + ".i64", session.input_path + ".idb"]
 
         errors = []
         for candidate in candidates:
@@ -978,17 +1000,65 @@ class IdalibSupervisor:
                 errors.append(str(e))
 
         raise FileNotFoundError(
-            "Could not reopen GUI-backed session headlessly. Tried: "
+            f"Could not reopen session '{session.session_id}' headlessly. Tried: "
             + ", ".join(candidates)
             + (f" ({'; '.join(errors)})" if errors else "")
         )
 
-    def _reopen_gui_session_headless(self, session: WorkerSession) -> WorkerSession:
+    @staticmethod
+    def _has_saved_database(path: str) -> bool:
+        if path.lower().endswith((".i64", ".idb")):
+            return True
+        return any(Path(path + ext).exists() for ext in (".i64", ".idb"))
+
+    def _worker_exited(self, session: WorkerSession) -> bool:
+        """An idalib worker that is gone, normally after saving and exiting on its idle TTL.
+
+        Adopted workers have no process handle; a refused connection is all we get.
+        """
+        if session.backend != "worker":
+            return False
+        if session.process is not None:
+            return self._process_exited(session)
+        return not self._session_is_usable(session)
+
+    def _reopen_lock(self, session_id: str) -> Lock:
+        with self._lock:
+            return self._reopen_locks.setdefault(session_id, Lock())
+
+    def _reopen_headless(self, session: WorkerSession) -> WorkerSession:
+        """Reopen a session in a fresh worker under the same session ID.
+
+        One reopen per session at a time: a second caller waits and gets the
+        replacement, instead of racing it for the database lock.
+        """
+        with self._reopen_lock(session.session_id):
+            with self._lock:
+                current = self.sessions.get(session.session_id)
+            if current is not None and current is not session:
+                current.last_accessed = datetime.now()
+                return current
+            return self._reopen_headless_locked(session)
+
+    def _reopen_headless_locked(self, session: WorkerSession) -> WorkerSession:
+        from_gui = session.backend == "gui"
         logger.info(
-            "GUI IDA backend for session %s is unavailable; reopening headless",
+            "%s for session %s; reopening headless",
+            "GUI IDA backend is unavailable" if from_gui else "Worker has exited",
             session.session_id,
         )
-        resolved = self._resolve_gui_fallback_path(session)
+        resolved = self._reopen_path(session)
+        options = {
+            "run_auto_analysis": False,
+            "build_caches": lean.warmup_default(),
+            "init_hexrays": lean.warmup_default(),
+            "idle_ttl_sec": lean.idle_ttl_sec(),
+            **session.open_options,
+        }
+        # A saved database needs no analysis. Without one (it could not be
+        # written), analysing again as the first open did beats an empty one.
+        if self._has_saved_database(resolved):
+            options["run_auto_analysis"] = False
         with self._lock:
             worker = self._allocate_worker_locked()
         preexisting_parts = self._existing_partial_database_parts(resolved)
@@ -998,9 +1068,7 @@ class IdalibSupervisor:
                 "idb_open",
                 {
                     "input_path": resolved,
-                    "run_auto_analysis": False,
-                    "build_caches": True,
-                    "init_hexrays": True,
+                    **options,
                     "preferred_session_id": session.session_id,
                 },
             )
@@ -1017,7 +1085,11 @@ class IdalibSupervisor:
             input_path=str(worker_session.get("input_path") or resolved),
             filename=str(worker_session.get("filename") or Path(resolved).name),
             is_analyzing=bool(worker_session.get("is_analyzing", False)),
-            metadata={**session.metadata, **dict(worker_session.get("metadata") or {}), "fallback_from_gui": True},
+            metadata={
+                **session.metadata,
+                **dict(worker_session.get("metadata") or {}),
+                ("fallback_from_gui" if from_gui else "reopened"): True,
+            },
             host=worker.host,
             port=worker.port,
             process=worker.process,
@@ -1025,6 +1097,7 @@ class IdalibSupervisor:
             owned=True,
             pid=worker.process.pid if worker.process is not None else None,
             last_warmup=opened.get("warmup") if isinstance(opened, dict) else None,
+            open_options=options,
         )
         with self._lock:
             current = self.sessions.get(session.session_id)
@@ -1088,7 +1161,11 @@ class IdalibSupervisor:
                 WORKER_WEDGED_GRACE_SEC,
             )
         if session.backend == "gui":
-            return self._reopen_gui_session_headless(session)
+            return self._reopen_headless(session)
+        if state == "dead" and (session.process is None or self._process_exited(session)):
+            # The worker saved and exited on its idle TTL (or died): hibernated,
+            # not lost. A reaped wedged worker is never reopened.
+            return self._reopen_headless(session)
         session_id = session.session_id
         with self._lock:
             current = self.sessions.get(session_id)
@@ -1129,6 +1206,7 @@ class IdalibSupervisor:
         with self._lock:
             if self.sessions.get(database) is session:
                 self._unregister_session_locked(database)
+                self._reopen_locks.pop(database, None)
         self._terminate_worker(session)
         if saved and session.owned:
             # The worker is SIGTERM'd without a clean close_database(), so the
@@ -1158,6 +1236,9 @@ class IdalibSupervisor:
         state = self._health_state(health)
         entry = session.to_list_dict(active=state != "dead")
         entry["busy"] = state == "busy"
+        if state == "dead" and session.backend == "worker":
+            # Reopened from its saved database by the next call that names it.
+            entry["hibernated"] = True
         return entry
 
     def list_sessions(self) -> list[IdalibSessionListInfo]:
@@ -1296,12 +1377,17 @@ def idb_open(
         "force_gui (adopt running GUI or launch a new IDA GUI process)."
     ] = "prefer_headless",
     run_auto_analysis: Annotated[bool, "Run automatic analysis on the binary"] = True,
-    build_caches: Annotated[bool, "Build core caches after open"] = True,
-    init_hexrays: Annotated[bool, "Initialize Hex-Rays decompiler after open"] = True,
+    build_caches: Annotated[
+        bool, "Build the strings cache now instead of on first use"
+    ] = lean.warmup_default(),
+    init_hexrays: Annotated[
+        bool, "Initialize Hex-Rays now instead of on the first decompile"
+    ] = lean.warmup_default(),
     idle_ttl_sec: Annotated[
         int,
-        "Minimum idle TTL in seconds before the headless worker self-exits.",
-    ] = 7200,
+        "Idle seconds before the worker saves the database and exits to free its memory. "
+        "The session stays listed and the next call that names it reopens it.",
+    ] = lean.idle_ttl_sec(),
     preferred_session_id: Annotated[
         str, "Preferred session ID (auto-generated if empty). Ignored if the file is already open in a GUI or worker session."
     ] = "",

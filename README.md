@@ -215,7 +215,7 @@ _Note_: The `idalib` feature was contributed by [Willi Ballenthin](https://githu
 
 ## Headless idalib Session Model
 
-`idalib-mcp` is a supervisor that keeps each open database in its own idalib worker process. Workers register themselves in a host-local discovery directory and outlive the supervisor that spawned them; any subsequent supervisor that wants the same path adopts the running worker. A worker self-exits when no request has hit it for its idle TTL (default 1 hour). Call `idb_close` to release a worker eagerly (freeing a slot toward `--max-workers`), adopted GUI/worker instances are detached rather than killed.
+`idalib-mcp` is a supervisor that keeps each open database in its own idalib worker process. Workers register themselves in a host-local discovery directory and outlive the supervisor that spawned them; any subsequent supervisor that wants the same path adopts the running worker. A worker saves its database and exits when no request has hit it for its idle TTL (default 10 minutes); the session stays in `idb_list` as `hibernated`, and the next call that names it reopens the saved database in a fresh worker under the same session ID. Call `idb_close` to release a worker eagerly (freeing a slot toward `--max-workers`), adopted GUI/worker instances are detached rather than killed.
 
 `idb_open` picks the backend via its `mode` parameter:
 
@@ -244,7 +244,7 @@ xrefs_to("ImportantExport", database="library")
 
 ### Management tools
 
-- `idb_open(input_path, mode="prefer_headless", run_auto_analysis=True, build_caches=True, init_hexrays=True, preferred_session_id="")`: Open a binary, warm up subsystems (strings cache, Hex-Rays), and return its session ID. If a worker or GUI for this path is already running on the host, that instance is adopted and `preferred_session_id` is ignored.
+- `idb_open(input_path, mode="prefer_headless", run_auto_analysis=True, build_caches=False, init_hexrays=False, idle_ttl_sec=600, preferred_session_id="")`: Open a binary and return its session ID. The strings cache and Hex-Rays are set up on first use unless `build_caches`/`init_hexrays` ask for them up front. If a worker or GUI for this path is already running on the host, that instance is adopted and `preferred_session_id` is ignored.
 - `idb_list()`: List open sessions and running GUI IDA instances. Each entry has `adopted` (True if this supervisor manages it, False for GUIs/workers discovered but not yet opened via `idb_open`), `backend` (`worker` or `gui`), `is_active`, and process IDs.
 - `idb_close(database, save=True)`: Save (optionally), unregister the session, and terminate its owned worker, freeing a slot toward `--max-workers`. Adopted GUI/worker instances are detached, not killed.
 - `idb_save(session_id, path="")`: Save a session's IDB to disk. Forwarded as a regular worker tool (`database=<id>` injected) — same signature in both backends.
@@ -254,6 +254,15 @@ Worker controls:
 
 - `--max-workers N`: maximum simultaneous database workers (`0` = unlimited, default `4`).
 - `IDA_MCP_MAX_WORKERS`: environment default for `--max-workers`.
+
+Memory (low-footprint defaults, `IDA_MCP_LEAN=0` restores the old behaviour):
+
+- `IDA_MCP_IDLE_TTL` (default `600`): idle seconds before a worker saves its database and exits. Its session hibernates and is reopened by the next call, so this only trades RAM against a short reopen.
+- `IDA_MCP_IDLE_TRIM` (default `30`, `0` = off): idle seconds before a worker drops Hex-Rays' cached decompilations and hands freed memory back to the OS.
+- `IDA_MCP_TRIM_WORKING_SET` (default on): at that point also trim the worker's working set on Windows; pages fault back in on the next call.
+- `IDA_MCP_SCHEMA_TTL` (default `60`): how long a worker started only to answer `tools/list` stays up.
+- `IDA_MCP_IDA_ARGS`: extra IDA command-line switches for every database a worker opens. None by default: ida.cfg's memory directives (`UNDO_*`, `XREF_CACHE_COUNT`, `DATABASE_MEMORY`) measured 8–16 MB worse, not better.
+- `scripts/bench_idalib_memory.py <binary>` measures a worker's memory through open, work and idle for any set of these.
 
 The bundled Codex plugin forwards the runtime's `IDA_MCP_*` configuration variables from the Codex host environment:
 
