@@ -16,6 +16,7 @@ from datetime import datetime
 import idapro
 import ida_auto
 
+from . import lean
 from .ida_mcp.api_core import invalidate_strings_cache
 
 logger = logging.getLogger(__name__)
@@ -172,7 +173,7 @@ class IDASessionManager:
     def _activate_database_path(self, input_path: str, run_auto_analysis: bool) -> None:
         self._close_active_database()
 
-        if idapro.open_database(input_path, run_auto_analysis=run_auto_analysis):
+        if idapro.open_database(input_path, run_auto_analysis=run_auto_analysis, args=lean.ida_args()):
             raise RuntimeError(f"Failed to open database: {input_path}")
 
     def _close_active_database(self) -> None:

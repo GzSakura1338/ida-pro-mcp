@@ -19,8 +19,9 @@ class _FakeIdapro(types.ModuleType):
         super().__init__("idapro")
         self.events: list[tuple] = []
 
-    def open_database(self, path, run_auto_analysis=False):
+    def open_database(self, path, run_auto_analysis=False, args=None):
         self.events.append(("open", path))
+        self.args = args
         return 0  # 0 == success; the manager treats a truthy return as failure
 
     def close_database(self, *args, **kwargs):
@@ -74,6 +75,16 @@ def _make_binary(tmp_path, name):
     path = tmp_path / name
     path.write_bytes(b"\x7fELF" + name.encode())
     return path
+
+
+def test_databases_open_with_the_configured_ida_switches(session_env, tmp_path, monkeypatch):
+    monkeypatch.delenv("IDA_MCP_IDA_ARGS", raising=False)
+    session_env.manager.open_binary(_make_binary(tmp_path, "a.elf"), run_auto_analysis=False)
+    assert session_env.idapro.args is None
+
+    monkeypatch.setenv("IDA_MCP_IDA_ARGS", "-dXREF_CACHE_COUNT=65536")
+    session_env.manager.open_binary(_make_binary(tmp_path, "b.elf"), run_auto_analysis=False)
+    assert session_env.idapro.args == "-dXREF_CACHE_COUNT=65536"
 
 
 def test_switching_binaries_invalidates_strings_cache(session_env, tmp_path):

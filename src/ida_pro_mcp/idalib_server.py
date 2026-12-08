@@ -24,6 +24,7 @@ from ida_pro_mcp.ida_mcp.rpc import (
     set_download_base_url,
     tool,
 )
+from ida_pro_mcp import lean
 from ida_pro_mcp.idalib_session_manager import get_session_manager
 from ida_pro_mcp.worker_lifecycle import WorkerLifecycle
 
@@ -103,12 +104,12 @@ def _deregister_from_discovery() -> None:
 def idb_open(
     input_path: Annotated[str, "Path to the binary file to analyze"],
     run_auto_analysis: Annotated[bool, "Run automatic analysis on the binary"] = True,
-    build_caches: Annotated[bool, "Build core caches after open"] = True,
-    init_hexrays: Annotated[bool, "Initialize Hex-Rays decompiler after open"] = True,
+    build_caches: Annotated[bool, "Build core caches after open"] = lean.warmup_default(),
+    init_hexrays: Annotated[bool, "Initialize Hex-Rays decompiler after open"] = lean.warmup_default(),
     idle_ttl_sec: Annotated[
         int,
         "Minimum idle TTL in seconds before the headless worker self-exits.",
-    ] = 600,
+    ] = lean.idle_ttl_sec(),
     preferred_session_id: Annotated[
         str,
         "Preferred session ID (auto-generated if empty). Ignored if the file is already open.",
@@ -176,6 +177,19 @@ def idb_list() -> IdalibListResult:
         return {"error": f"Failed to list sessions: {e}"}
 
 
+def _release_memory() -> None:
+    """Idle hook, on the IDA thread: drop decompiler caches and give memory back to the OS."""
+    if get_session_manager().list_sessions():
+        try:
+            import ida_hexrays
+
+            if ida_hexrays.init_hexrays_plugin():
+                ida_hexrays.clear_cached_cfuncs()
+        except Exception:
+            logger.debug("clearing cached decompilations failed", exc_info=True)
+    lean.release_process_memory(working_set=lean.trim_working_set())
+
+
 def _install_dispatch_hook() -> None:
     """Wrap the registry dispatcher so every request bumps the watchdog timer."""
     original = MCP_SERVER.registry.dispatch
@@ -218,12 +232,19 @@ def main():
         ),
     )
     parser.add_argument(
+        "--idle-ttl",
+        type=float,
+        default=WorkerLifecycle.IDLE_TTL_SEC,
+        help="Seconds without a request before a worker exits, until idb_open sets its own TTL.",
+    )
+    parser.add_argument(
         "input_path",
         type=Path,
         nargs="?",
         help="Path to the input file to analyze (optional).",
     )
     args = parser.parse_args()
+    _LIFECYCLE.idle_ttl_sec = args.idle_ttl
 
     if args.verbose:
         log_level = logging.DEBUG
@@ -268,6 +289,7 @@ def main():
     _LIFECYCLE.set_busy_probe(lambda: _PUMP.busy_status() is not None)
     _LIFECYCLE.start(on_shutdown=_on_lifecycle_exit)
     _install_dispatch_hook()
+    _PUMP.set_idle_hook(_release_memory, lean.idle_trim_sec())
 
     def cleanup_and_exit(signum, frame):
         logger.info("Signal %s received; shutting down", signum)

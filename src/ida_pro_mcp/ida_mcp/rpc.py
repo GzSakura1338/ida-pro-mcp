@@ -19,7 +19,10 @@ MCP_SERVER = McpServer("ida-pro-mcp", extensions=MCP_EXTENSIONS)
 
 OUTPUT_LIMIT_MAX_CHARS = 50000
 OUTPUT_CACHE_MAX_SIZE = 100
-_output_cache: dict[str, Any] = {}
+# Truncated outputs are kept as their JSON text (a fraction of the objects'
+# size) and the oldest are dropped past this many characters.
+OUTPUT_CACHE_MAX_CHARS = 32 * 1024 * 1024
+_output_cache: dict[str, str] = {}
 _DOWNLOAD_BASE_URL_DEFAULT = "http://127.0.0.1:13337"
 
 
@@ -125,14 +128,17 @@ def _build_download_meta(output_id: str, total_chars: int) -> dict:
 
 
 def get_cached_output(output_id: str) -> Optional[Any]:
-    return _output_cache.get(output_id)
+    serialized = _output_cache.get(output_id)
+    return None if serialized is None else json.loads(serialized)
 
 
-def _cache_output(output_id: str, data: Any) -> None:
-    if len(_output_cache) >= OUTPUT_CACHE_MAX_SIZE:
-        oldest_key = next(iter(_output_cache))
-        del _output_cache[oldest_key]
-    _output_cache[output_id] = data
+def _cache_output(output_id: str, serialized: str) -> None:
+    _output_cache[output_id] = serialized
+    total = sum(len(text) for text in _output_cache.values())
+    while len(_output_cache) > 1 and (
+        len(_output_cache) > OUTPUT_CACHE_MAX_SIZE or total > OUTPUT_CACHE_MAX_CHARS
+    ):
+        total -= len(_output_cache.pop(next(iter(_output_cache))))
 
 
 def _limit_output_response(response: dict) -> dict:
@@ -148,7 +154,7 @@ def _limit_output_response(response: dict) -> dict:
         return response
 
     output_id = _generate_output_id()
-    _cache_output(output_id, structured)
+    _cache_output(output_id, serialized)
 
     preview = _truncate_value(structured)
     download_meta = _build_download_meta(output_id, len(serialized))

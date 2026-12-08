@@ -168,3 +168,70 @@ def test_job_submitted_before_run_is_queued_not_rejected():
     submitter.join(timeout=5)
     pump.stop()
     assert results == ["late"]
+
+
+def _wait_for(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_idle_hook_runs_once_on_the_pump_thread_after_a_quiet_spell():
+    pump = MainThreadPump()
+    calls: list[int] = []
+    pump.set_idle_hook(lambda: calls.append(threading.get_ident()), after_sec=0.05)
+    thread = _run_pump(pump)
+    try:
+        time.sleep(0.15)
+        assert calls == [], "no job ran yet, so there is nothing to release"
+        pump.submit(lambda: None, timeout=5)
+        assert _wait_for(lambda: len(calls) == 1)
+        time.sleep(0.15)
+        assert calls == [thread.ident]
+        pump.submit(lambda: None, timeout=5)
+        assert _wait_for(lambda: len(calls) == 2)
+    finally:
+        pump.stop()
+
+
+def test_idle_hook_waits_for_the_quiet_period():
+    pump = MainThreadPump()
+    calls: list[str] = []
+    pump.set_idle_hook(lambda: calls.append("hook"), after_sec=0.5)
+    _run_pump(pump)
+    try:
+        for _ in range(5):
+            pump.submit(lambda: None, timeout=5)
+            time.sleep(0.05)
+        assert calls == []
+        assert _wait_for(lambda: calls == ["hook"])
+    finally:
+        pump.stop()
+
+
+def test_idle_hook_failure_does_not_stop_the_pump():
+    pump = MainThreadPump()
+    pump.set_idle_hook(lambda: (_ for _ in ()).throw(RuntimeError("hook")), after_sec=0.01)
+    _run_pump(pump)
+    try:
+        pump.submit(lambda: None, timeout=5)
+        time.sleep(0.1)
+        assert pump.submit(lambda: "alive", timeout=5) == "alive"
+    finally:
+        pump.stop()
+
+
+def test_zero_idle_delay_disables_the_hook():
+    pump = MainThreadPump()
+    calls: list[str] = []
+    pump.set_idle_hook(lambda: calls.append("hook"), after_sec=0)
+    _run_pump(pump)
+    try:
+        pump.submit(lambda: None, timeout=5)
+        time.sleep(0.1)
+        assert calls == []
+    finally:
+        pump.stop()

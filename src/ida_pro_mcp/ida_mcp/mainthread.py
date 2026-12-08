@@ -51,6 +51,10 @@ class MainThreadPump:
         self._thread_id: int | None = None
         self._current: _Job | None = None
         self._running = False
+        self._idle_hook: Callable[[], Any] | None = None
+        self._idle_after = 0.0
+        self._last_job_end = time.monotonic()
+        self._idle_hook_due = False
 
     # -- state -------------------------------------------------------------
 
@@ -84,6 +88,26 @@ class MainThreadPump:
         self._thread_id = threading.get_ident()
         self._running = True
 
+    def set_idle_hook(self, hook: Callable[[], Any] | None, after_sec: float) -> None:
+        """Run `hook` on the pump thread once the queue has been empty for `after_sec`.
+
+        It runs once per quiet spell: the next job re-arms it.
+        """
+        self._idle_hook = hook if after_sec > 0 else None
+        self._idle_after = after_sec
+
+    def _maybe_run_idle_hook(self) -> None:
+        hook = self._idle_hook
+        if hook is None or not self._idle_hook_due:
+            return
+        if time.monotonic() - self._last_job_end < self._idle_after:
+            return
+        self._idle_hook_due = False
+        try:
+            hook()
+        except Exception:
+            logger.exception("idle hook failed")
+
     def run(self, poll_interval: float = 0.25) -> None:
         """Drain jobs until :meth:`stop`. Call from the IDA main thread."""
         self.arm()
@@ -92,6 +116,7 @@ class MainThreadPump:
                 try:
                     job = self._queue.get(timeout=poll_interval)
                 except queue.Empty:
+                    self._maybe_run_idle_hook()
                     continue
                 if job.cancelled:
                     job.done.set()
@@ -101,6 +126,8 @@ class MainThreadPump:
                     job.run()
                 finally:
                     self._current = None
+                    self._last_job_end = time.monotonic()
+                    self._idle_hook_due = True
         finally:
             self._running = False
             self._drain_pending()
