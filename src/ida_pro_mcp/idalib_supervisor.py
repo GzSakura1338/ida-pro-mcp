@@ -823,7 +823,7 @@ class IdalibSupervisor:
         run_auto_analysis: bool = True,
         build_caches: bool = True,
         init_hexrays: bool = True,
-        idle_ttl_sec: int = 600,
+        idle_ttl_sec: int = 7200,
         session_id: str | None = None,
     ) -> WorkerSession:
         if mode not in IDB_OPEN_MODES:
@@ -1301,7 +1301,7 @@ def idb_open(
     idle_ttl_sec: Annotated[
         int,
         "Minimum idle TTL in seconds before the headless worker self-exits.",
-    ] = 600,
+    ] = 7200,
     preferred_session_id: Annotated[
         str, "Preferred session ID (auto-generated if empty). Ignored if the file is already open in a GUI or worker session."
     ] = "",
